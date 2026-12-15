@@ -87,16 +87,22 @@ pub enum PlayerBarVis {
     Off,
     Spectrum,
     Waveform,
+    /// A pool of glossy black liquid whose spikes rise with the music.
+    Ferrofluid,
+    /// The light along the window's panel edges glows with the bass.
+    Rims,
 }
 
 impl PlayerBarVis {
     /// The mode a click on the player bar moves to: spectrum, waveform,
-    /// then off, as Winamp's visualizer cycles.
+    /// ferrofluid, rim glow, then off, as Winamp's visualizer cycles.
     pub fn next(self) -> Self {
         match self {
             Self::Off => Self::Spectrum,
             Self::Spectrum => Self::Waveform,
-            Self::Waveform => Self::Off,
+            Self::Waveform => Self::Ferrofluid,
+            Self::Ferrofluid => Self::Rims,
+            Self::Rims => Self::Off,
         }
     }
 }
@@ -1541,7 +1547,12 @@ mod tests {
         let json = serde_json::to_string(&disabled).unwrap();
         let restored: Settings = serde_json::from_str(&json).unwrap();
         assert!(!restored.player_bar_vis_click);
-        for mode in [PlayerBarVis::Spectrum, PlayerBarVis::Waveform] {
+        for mode in [
+            PlayerBarVis::Spectrum,
+            PlayerBarVis::Waveform,
+            PlayerBarVis::Ferrofluid,
+            PlayerBarVis::Rims,
+        ] {
             let settings = Settings {
                 player_bar_vis: mode,
                 ..Settings::default()
@@ -1554,7 +1565,11 @@ mod tests {
         assert_eq!(spectrum.player_bar_vis, PlayerBarVis::Spectrum);
         assert_eq!(PlayerBarVis::Off.next(), PlayerBarVis::Spectrum);
         assert_eq!(PlayerBarVis::Spectrum.next(), PlayerBarVis::Waveform);
-        assert_eq!(PlayerBarVis::Waveform.next(), PlayerBarVis::Off);
+        assert_eq!(PlayerBarVis::Waveform.next(), PlayerBarVis::Ferrofluid);
+        assert_eq!(PlayerBarVis::Ferrofluid.next(), PlayerBarVis::Rims);
+        assert_eq!(PlayerBarVis::Rims.next(), PlayerBarVis::Off);
+        let fluid: Settings = serde_json::from_str(r#"{"player_bar_vis":"ferrofluid"}"#).unwrap();
+        assert_eq!(fluid.player_bar_vis, PlayerBarVis::Ferrofluid);
     }
 
     #[test]

@@ -7,6 +7,7 @@ pub mod collection;
 pub(crate) mod devices;
 mod dialogs;
 pub(crate) mod friends;
+pub mod glass_fluid;
 pub mod home;
 mod keys;
 pub mod library;
@@ -92,6 +93,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             ),
         );
     }
+    if app.palette.is_glass() {
+        glass_backdrop(app, ui);
+    }
     player_bar::show(app, ui);
     if app.lyrics_fullscreen.is_some() {
         lyrics::fullscreen(app, ui);
@@ -99,6 +103,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         if app.settings.sidebar_visible {
             sidebar::show(app, ui);
         }
+        let right_panel = app.show_queue_panel || app.show_lyrics_panel || app.show_friends_panel;
         if app.show_queue_panel {
             queue::side_panel(app, ui);
         }
@@ -108,7 +113,31 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         if app.show_friends_panel {
             friends::side_panel(app, ui);
         }
+        let page = ui.available_rect_before_wrap();
         central(app, ui);
+        if app.palette.is_glass() {
+            let glow =
+                (app.settings.player_bar_vis == crate::settings::PlayerBarVis::Rims).then(|| {
+                    let dark = ui.visuals().dark_mode;
+                    let tint = player_bar::vis_colours(
+                        app.now_playing_palette(),
+                        app.palette.accent,
+                        dark,
+                    )
+                    .first()
+                    .copied()
+                    .unwrap_or(app.palette.accent);
+                    (app.rim_pulse.level(), tint)
+                });
+            glass_rims(
+                ui,
+                &app.palette,
+                page,
+                app.settings.sidebar_visible,
+                right_panel,
+                glow,
+            );
+        }
     }
     keep_room_for_panels(app, ctx);
     devices::popup(app, ctx);
@@ -118,6 +147,120 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     toasts(app, ctx, theme::PLAYER_BAR_HEIGHT + 16.0);
     caption_buttons(ui, &app.palette, app.locale);
     fastframe_titlebar::resize(ui);
+}
+
+/// The liquid glass window's ground: the playing cover, blurred, stretched
+/// over the whole window under every panel, whose see-through colours let
+/// it show. Until a cover has been blurred the ground is the window colour,
+/// made opaque, so a see-through palette never shows the desktop.
+fn glass_backdrop(app: &mut App, ui: &mut egui::Ui) {
+    let rect = ui.ctx().content_rect();
+    let painter = ui.painter();
+    painter.rect_filled(rect, 0.0, app.palette.window.to_opaque());
+    if let Some(texture) = app.glass_backdrop(ui.ctx()) {
+        let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        painter.image(texture, rect, uv, Color32::WHITE);
+    }
+    // Under glass the ferrofluid fills the window, seen through the panels.
+    if app.settings.player_bar_vis == crate::settings::PlayerBarVis::Ferrofluid {
+        glass_fluid::paint(app, ui, rect);
+    } else {
+        app.glass_fluid = None;
+    }
+}
+
+/// Light along the glass edges that face the page: down the sidebar's and
+/// the right panel's inner edges, brightest at the top as if lit from above,
+/// and across the player bar's top with a soft glow under it.
+///
+/// With the rim glow visualizer, `glow` carries its pulse (0 to 1) and the
+/// cover's colour: the edges take on that colour and a light spills from
+/// them into the page, wider and brighter as the bass hits.
+fn glass_rims(
+    ui: &egui::Ui,
+    palette: &theme::Palette,
+    page: Rect,
+    left: bool,
+    right: bool,
+    glow: Option<(f32, Color32)>,
+) {
+    let light = palette.glass;
+    let faint = light.gamma_multiply(0.3);
+    let edge = |x: f32| {
+        Rect::from_min_max(
+            egui::pos2(x, page.top()),
+            egui::pos2(x + 1.0, page.bottom()),
+        )
+    };
+    let (pulse, tint) = glow.unwrap_or((0.0, Color32::TRANSPARENT));
+    let lit = pulse > 0.0;
+    // How far the glow spills into the page, and how strong it is there.
+    let spill = 4.0 + 26.0 * pulse;
+    let spill_colour = tint.gamma_multiply(0.45 * pulse);
+    let lit_line = tint.gamma_multiply(0.4 + 0.6 * pulse);
+    let painter = ui.painter();
+    if left {
+        widgets::paint_vertical_gradient(ui, edge(page.left() - 1.0), light, faint);
+        if lit {
+            widgets::paint_vertical_gradient(ui, edge(page.left() - 1.0), lit_line, faint);
+            let into = Rect::from_min_max(
+                egui::pos2(page.left(), page.top()),
+                egui::pos2(page.left() + spill, page.bottom()),
+            );
+            painter.add(horizontal_gradient(
+                into,
+                spill_colour,
+                Color32::TRANSPARENT,
+            ));
+        }
+    }
+    if right {
+        widgets::paint_vertical_gradient(ui, edge(page.right()), light, faint);
+        if lit {
+            widgets::paint_vertical_gradient(ui, edge(page.right()), lit_line, faint);
+            let into = Rect::from_min_max(
+                egui::pos2(page.right() - spill, page.top()),
+                egui::pos2(page.right(), page.bottom()),
+            );
+            painter.add(horizontal_gradient(
+                into,
+                Color32::TRANSPARENT,
+                spill_colour,
+            ));
+        }
+    }
+    let full = ui.ctx().content_rect();
+    let bar_top = page.bottom();
+    let rim = Rect::from_min_max(
+        egui::pos2(full.left(), bar_top),
+        egui::pos2(full.right(), bar_top + 1.0),
+    );
+    painter.rect_filled(rim, 0.0, light);
+    let glow = Rect::from_min_max(rim.left_bottom(), egui::pos2(full.right(), bar_top + 14.0));
+    widgets::paint_vertical_gradient(ui, glow, light.gamma_multiply(0.18), Color32::TRANSPARENT);
+    if lit {
+        painter.rect_filled(rim, 0.0, lit_line);
+        let above = Rect::from_min_max(
+            egui::pos2(full.left(), bar_top - spill),
+            egui::pos2(full.right(), bar_top),
+        );
+        widgets::paint_vertical_gradient(ui, above, Color32::TRANSPARENT, spill_colour);
+        let below =
+            Rect::from_min_max(rim.left_bottom(), egui::pos2(full.right(), bar_top + spill));
+        widgets::paint_vertical_gradient(ui, below, spill_colour, Color32::TRANSPARENT);
+    }
+}
+
+/// A rectangle shaded from `left` to `right`.
+fn horizontal_gradient(rect: Rect, left: Color32, right: Color32) -> egui::Shape {
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), left);
+    mesh.colored_vertex(rect.right_top(), right);
+    mesh.colored_vertex(rect.right_bottom(), right);
+    mesh.colored_vertex(rect.left_bottom(), left);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    egui::Shape::mesh(mesh)
 }
 
 /// The main window's narrowest width with these panels open: their least
@@ -578,6 +721,16 @@ fn header_wash(
 ) -> Option<(Color32, Color32)> {
     if let Some(art) = art {
         let strength = if overview { 0.45 } else { 0.85 };
+        if palette.is_glass() {
+            // Over see-through glass an opaque wash would end in a hard
+            // edge where it meets the page: tint the glass and fade out.
+            let [r, g, b, _] = art.to_srgba_unmultiplied();
+            let alpha = (strength * 0.5 * f32::from(palette.window.a())) as u8;
+            return Some((
+                Color32::from_rgba_unmultiplied(r, g, b, alpha),
+                Color32::TRANSPARENT,
+            ));
+        }
         return Some((blend(palette.window, art, strength), palette.window));
     }
     (palette.tint.a() > 0).then_some((palette.tint, Color32::TRANSPARENT))

@@ -832,6 +832,10 @@ pub enum Command {
     Accent {
         url: String,
     },
+    /// Blur a cover for the liquid glass backdrop.
+    Backdrop {
+        url: String,
+    },
     Shutdown,
     /// Internal: the Web API browser flow produced a grant.
     WebSignedIn {
@@ -1118,6 +1122,11 @@ pub enum Event {
     Accent {
         url: String,
         palette: Result<Vec<[u8; 3]>, String>,
+    },
+    /// A cover blurred for the liquid glass backdrop, or why it could not be.
+    Backdrop {
+        url: String,
+        backdrop: Result<crate::images::Backdrop, String>,
     },
     Error(String),
     /// GitHub answered an update check, or the request failed.
@@ -1443,6 +1452,7 @@ impl Backend {
             && !matches!(
                 command,
                 Command::Accent { .. }
+                    | Command::Backdrop { .. }
                     | Command::ClearAudioCache
                     | Command::Shutdown
                     | Command::CheckForUpdates { .. }
@@ -2696,6 +2706,7 @@ impl Worker {
                     self.emit(Event::Api(response));
                 }
                 Command::Accent { url } => self.accent(url),
+                Command::Backdrop { url } => self.backdrop(url),
                 Command::WebSignedIn {
                     source,
                     token,
@@ -5250,6 +5261,17 @@ impl Worker {
             // first, so the retry downloads the cover again.
             let palette = art.palette(&url).await;
             let _ = events.send(Event::Accent { url, palette });
+            waker.wake();
+        });
+    }
+
+    fn backdrop(&self, url: String) {
+        let art = self.art.clone();
+        let events = self.events.clone();
+        let waker = self.waker.clone();
+        tokio::spawn(async move {
+            let backdrop = art.backdrop(&url).await;
+            let _ = events.send(Event::Backdrop { url, backdrop });
             waker.wake();
         });
     }

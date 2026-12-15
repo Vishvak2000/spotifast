@@ -156,6 +156,50 @@ fn visualizer(app: &mut App, ui: &egui::Ui, rect: Rect, now: Option<&NowPlaying>
             spectrum(&painter, rect, &levels, &peaks, &colours, strength);
             sounding || !app.player_bar_analyser.settled()
         }
+        PlayerBarVis::Ferrofluid => {
+            let resting =
+                !sounding && app.player_bar_analyser.settled() && app.player_bar_fluid.settled();
+            if !resting {
+                let samples = if sounding {
+                    app.winamp
+                        .tap
+                        .window(vis::WIDE_SAMPLES, app.visualizer_lag())
+                } else {
+                    Vec::new()
+                };
+                let clock = std::time::Instant::now();
+                let levels = app.player_bar_analyser.step(&samples, clock);
+                app.player_bar_fluid.step(&levels, clock);
+            }
+            // A still pool is drawn too, and needs no more frames. Under
+            // liquid glass the fluid fills the window behind the panels
+            // instead (`glass_fluid`), and this only moves it.
+            if !app.palette.is_glass() {
+                ferrofluid(&painter, rect, &app.player_bar_fluid, &colours, dark);
+            }
+            !resting
+        }
+        PlayerBarVis::Rims => {
+            let resting = !sounding && app.player_bar_analyser.settled() && app.rim_pulse.settled();
+            if !resting {
+                let samples = if sounding {
+                    app.winamp
+                        .tap
+                        .window(vis::WIDE_SAMPLES, app.visualizer_lag())
+                } else {
+                    Vec::new()
+                };
+                let clock = std::time::Instant::now();
+                let levels = app.player_bar_analyser.step(&samples, clock);
+                app.rim_pulse.step(&levels, clock);
+            }
+            // Under liquid glass the window's own rims glow (`glass_rims`);
+            // elsewhere the bar's top edge is the rim.
+            if !app.palette.is_glass() {
+                bar_rim(&painter, rect, app.rim_pulse.level(), &colours, strength);
+            }
+            !resting
+        }
         PlayerBarVis::Waveform => {
             if !sounding {
                 return false;
@@ -188,7 +232,28 @@ fn visualizer(app: &mut App, ui: &egui::Ui, rect: Rect, now: Option<&NowPlaying>
 /// brightness, so the words the bars pass behind always stand out: no lighter
 /// than [`DARK_CEILING`] under the dark theme's white text, no darker than
 /// [`LIGHT_FLOOR`] under the light theme's dark text.
-fn vis_colours(art: Option<&[[u8; 3]]>, accent: Color32, dark: bool) -> Vec<Color32> {
+/// The player bar's top edge lit by the rim glow `pulse`, with a soft
+/// light falling from it, in the cover's first colour.
+fn bar_rim(painter: &egui::Painter, rect: Rect, pulse: f32, colours: &[Color32], strength: f32) {
+    if pulse <= 0.0 {
+        return;
+    }
+    let colour = colours.first().copied().unwrap_or(Color32::WHITE);
+    let line = Rect::from_min_size(rect.left_top(), vec2(rect.width(), 1.5));
+    painter.rect_filled(
+        line,
+        0.0,
+        colour.gamma_multiply((0.35 + 0.65 * pulse) * strength),
+    );
+    let glow = Rect::from_min_size(line.left_bottom(), vec2(rect.width(), 6.0 + 22.0 * pulse));
+    painter.add(crate::ui::widgets::vertical_gradient(
+        glow,
+        colour.gamma_multiply(0.4 * pulse * strength),
+        Color32::TRANSPARENT,
+    ));
+}
+
+pub(super) fn vis_colours(art: Option<&[[u8; 3]]>, accent: Color32, dark: bool) -> Vec<Color32> {
     use crate::images::has_hue;
     use egui::ecolor::Hsva;
     let keep = |mut colour: Hsva, vivid: bool| {
@@ -337,6 +402,124 @@ fn spectrum(
     painter.add(egui::Shape::mesh(mesh));
 }
 
+/// Where the ferrofluid's pool lies at rest, and how much more a loud
+/// passage swells it, as shares of the bar's height; and how high a full
+/// spike reaches above it.
+const FLUID_POOL: (f32, f32) = (0.12, 0.1);
+const FLUID_REACH: f32 = 0.78;
+/// How opaque the liquid is over a dark bar and over a light one, where it
+/// stays fainter so the bar's dark text reads over it.
+const FLUID_ALPHA: (f32, f32) = (0.94, 0.45);
+/// How far up from the foot the cover's colour glows through the liquid.
+const FLUID_GLOW: f32 = 12.0;
+
+/// The ferrofluid: a pool of glossy black liquid along the foot of the bar
+/// with a spike standing over each group of bands, lit from above so its
+/// flanks catch a highlight, and tinted from beneath by the visualizer's
+/// colours. One mesh of a few thousand triangles, a column every three
+/// points.
+fn ferrofluid(
+    painter: &egui::Painter,
+    rect: Rect,
+    fluid: &crate::vis::Ferrofluid,
+    colours: &[Color32],
+    dark: bool,
+) {
+    use egui::Rgba;
+    let spikes = fluid.heights();
+    let count = spikes.len();
+    let spacing = rect.width() / count as f32;
+    let time = fluid.clock();
+    let reach = rect.height() * FLUID_REACH;
+    let pool = rect.height() * (FLUID_POOL.0 + FLUID_POOL.1 * fluid.pool().clamp(0.0, 1.0));
+    let columns = ((rect.width() / 3.0).ceil() as usize).clamp(32, 1200);
+    let step = rect.width() / columns as f32;
+    // The surface's height above the foot at each column.
+    let surface: Vec<f32> = (0..=columns)
+        .map(|column| {
+            let x = column as f32 * step;
+            let ripple = 1.0 + 0.18 * (x * 0.013 + time * 0.9).sin();
+            let mut height = pool * ripple;
+            let nearest = (x / spacing) as isize;
+            for spike in (nearest - 2).max(0)..(nearest + 3).min(count as isize) {
+                let index = spike as usize;
+                let tall = spikes[index].max(0.0);
+                if tall <= 0.0 {
+                    continue;
+                }
+                let drift = 0.18 * spacing * (time * 0.35 + index as f32 * 2.1).sin();
+                let centre = (index as f32 + 0.5) * spacing + drift;
+                let half = spacing * (0.62 + 0.25 * tall.min(1.0));
+                let along = ((x - centre) / half).abs();
+                if along < 1.0 {
+                    // Concave flanks to a sharp tip, as a ferrofluid spike.
+                    height += tall * reach * (1.0 - along).powf(2.6);
+                }
+            }
+            height.min(rect.height() - 1.0)
+        })
+        .collect();
+
+    let alpha = if dark { FLUID_ALPHA.0 } else { FLUID_ALPHA.1 };
+    let colour = |rgba: Rgba, a: f32| {
+        Color32::from(Rgba::from_rgba_unmultiplied(
+            rgba.r().min(1.0),
+            rgba.g().min(1.0),
+            rgba.b().min(1.0),
+            a.clamp(0.0, 1.0),
+        ))
+    };
+    // Two low lights, a key from the left and a fainter one from the
+    // right, so each spike's flanks catch a thin streak and the rest stays
+    // black.
+    let key = vec2(-1.0, 0.55).normalized();
+    let fill = vec2(1.0, 0.45).normalized();
+    let mut mesh = egui::Mesh::default();
+    for column in 0..=columns {
+        let x = rect.left() + column as f32 * step;
+        let height = surface[column];
+        let before = surface[column.saturating_sub(1)];
+        let after = surface[(column + 1).min(columns)];
+        let slope = (after - before) / (2.0 * step);
+        let normal = vec2(-slope, 1.0).normalized();
+        let shine =
+            normal.dot(key).max(0.0).powf(40.0) + 0.35 * normal.dot(fill).max(0.0).powf(30.0);
+        // The rim catches a faint sheen, as a wet surface does.
+        let edge = (1.0 - normal.y).clamp(0.0, 1.0) * 0.25;
+        let tint = Rgba::from(swept(colours, column as f32 / columns as f32).to_opaque());
+        let body = Rgba::from_rgb(0.003, 0.003, 0.004) + tint * 0.01;
+        let light = Rgba::from_rgb(1.0, 1.0, 1.0) * 0.75 + tint * 0.6;
+        let top = rect.bottom() - height;
+        let base = mesh.vertices.len() as u32;
+        // A feathered edge, the lit skin, the dark body, and the foot lit
+        // from beneath in the cover's colour.
+        mesh.colored_vertex(pos2(x, top - 1.2), Color32::TRANSPARENT);
+        mesh.colored_vertex(
+            pos2(x, top),
+            colour(body + light * (shine * 0.9 + edge * 0.25), alpha),
+        );
+        mesh.colored_vertex(
+            pos2(x, (top + 7.0).min(rect.bottom())),
+            colour(body + light * shine * 0.08, alpha),
+        );
+        let skin = (top + 7.0).min(rect.bottom());
+        mesh.colored_vertex(
+            pos2(x, skin.max(rect.bottom() - FLUID_GLOW)),
+            colour(body, alpha),
+        );
+        mesh.colored_vertex(pos2(x, rect.bottom()), colour(body + tint * 0.1, alpha));
+        if column > 0 {
+            let previous = base - 5;
+            for row in 0..4 {
+                let (a, b) = (previous + row, base + row);
+                mesh.add_triangle(a, b, b + 1);
+                mesh.add_triangle(a, b + 1, a + 1);
+            }
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
 /// The wave as a neon line in layers of glow, swept across the visualizer's
 /// colours from the bass to the treble, over a faint shading down to the
 /// midline and a dim mirrored echo.
@@ -394,7 +577,12 @@ fn waveform(
 /// Ease the final fill's RGB. Untinted custom panels keep their alpha while
 /// the colour returns to the panel colour.
 fn eased_fill(ctx: &egui::Context, panel: Color32, tint: Option<Color32>) -> Color32 {
-    let target = tint.map_or(panel, |tint| super::blend(panel, tint, TINT_STRENGTH));
+    // A see-through panel (liquid glass) stays as see-through once tinted.
+    let target = tint.map_or(panel, |tint| {
+        let [r, g, b, _] =
+            super::blend(panel.to_opaque(), tint, TINT_STRENGTH).to_srgba_unmultiplied();
+        Color32::from_rgba_unmultiplied(r, g, b, panel.a())
+    });
     // Color32 stores premultiplied RGB, so interpolate unmultiplied channels.
     let [r, g, b, _] = target.to_srgba_unmultiplied();
     // A new pass after sign-out gets new ids without clearing other animations.

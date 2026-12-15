@@ -1392,11 +1392,15 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
                 play_here(app);
                 app.local.playback = crate::player::Playback::Paused;
             }
-            "player-bar-spectrum" | "player-bar-waveform" => {
-                app.settings.player_bar_vis = if surface == "player-bar-spectrum" {
-                    crate::settings::PlayerBarVis::Spectrum
-                } else {
-                    crate::settings::PlayerBarVis::Waveform
+            "player-bar-spectrum"
+            | "player-bar-waveform"
+            | "player-bar-ferrofluid"
+            | "player-bar-rims" => {
+                app.settings.player_bar_vis = match surface {
+                    "player-bar-spectrum" => crate::settings::PlayerBarVis::Spectrum,
+                    "player-bar-waveform" => crate::settings::PlayerBarVis::Waveform,
+                    "player-bar-rims" => crate::settings::PlayerBarVis::Rims,
+                    _ => crate::settings::PlayerBarVis::Ferrofluid,
                 };
                 play_here(app);
                 app.local.playback = crate::player::Playback::Playing;
@@ -1732,6 +1736,18 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
             }
             "dark" => {
                 app.settings.theme = crate::settings::ThemeChoice::Dark;
+                app.actions.push(Action::SettingsChanged);
+            }
+            // The Liquid Glass theme from contrib, without the themes folder.
+            "glass" => {
+                let filename = "Liquid Glass.json".to_string();
+                let palette = fastframe_theme::parse_palette::<crate::theme::Palette>(
+                    include_str!("../contrib/themes/Liquid Glass.json"),
+                )
+                .expect("the Liquid Glass theme parses");
+                app.settings.custom_theme = Some(filename.clone());
+                app.settings.custom_theme_cache =
+                    Some(crate::theme::CustomTheme { filename, palette });
                 app.actions.push(Action::SettingsChanged);
             }
             // Settings filtered down to the skin cards.

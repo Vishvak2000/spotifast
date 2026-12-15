@@ -1101,3 +1101,267 @@ mod tests {
         assert!(analyser.peaks()[band] < top - 0.2);
     }
 }
+
+/// Spikes in the player bar's ferrofluid.
+pub const FLUID_SPIKES: usize = 28;
+/// How hard a spike is pulled to its band's level, how quickly its wobble
+/// dies away, and how strongly it pulls its neighbours along: springy
+/// enough to overshoot and settle as liquid does.
+const FLUID_STIFFNESS: f32 = 170.0;
+const FLUID_DAMPING: f32 = 11.0;
+const FLUID_TENSION: f32 = 40.0;
+/// The same for the pool the spikes stand in, which swells with loudness.
+const POOL_STIFFNESS: f32 = 60.0;
+const POOL_DAMPING: f32 = 9.0;
+/// The longest step the springs take at once, so they stay stable at any
+/// frame rate.
+const FLUID_STEP: f32 = 1.0 / 240.0;
+/// Below this every spring is at rest.
+const FLUID_REST: f32 = 0.002;
+
+/// The player bar's ferrofluid: a spike over each group of the analyser's
+/// bands, each on a damped spring towards its group's level and tied to
+/// its neighbours, over a pool that rises with the overall loudness. Only
+/// the physics lives here; the player bar draws it.
+#[derive(Default)]
+pub struct Ferrofluid {
+    heights: [f32; FLUID_SPIKES],
+    speeds: [f32; FLUID_SPIKES],
+    pool: f32,
+    pool_speed: f32,
+    /// Seconds of motion, which drives the slow drift and shimmer; it
+    /// stops while the fluid is at rest, so a still pool stays still.
+    clock: f32,
+    last: Option<Instant>,
+}
+
+impl Ferrofluid {
+    /// Moves the spikes towards `levels` (the analyser's bands, 0 to 1)
+    /// for the time since the last step.
+    pub fn step(&mut self, levels: &[f32], now: Instant) {
+        let elapsed = self
+            .last
+            .map_or(STEP, |last| now.saturating_duration_since(last))
+            .min(Duration::from_millis(100))
+            .as_secs_f32();
+        self.last = Some(now);
+        let mut targets = [0.0; FLUID_SPIKES];
+        if !levels.is_empty() {
+            for (spike, target) in targets.iter_mut().enumerate() {
+                let start = spike * levels.len() / FLUID_SPIKES;
+                let end = ((spike + 1) * levels.len() / FLUID_SPIKES).max(start + 1);
+                let level = levels[start..end.min(levels.len())]
+                    .iter()
+                    .copied()
+                    .fold(0.0, f32::max);
+                // A slow shimmer of its own, so no two spikes move alike.
+                let spike = spike as f32;
+                let shimmer = 0.88 + 0.12 * (self.clock * (2.1 + spike * 0.37) + spike * 1.3).sin();
+                *target = level.powf(0.8) * shimmer;
+            }
+        }
+        let loudness = if levels.is_empty() {
+            0.0
+        } else {
+            levels.iter().sum::<f32>() / levels.len() as f32
+        };
+        let mut left = elapsed;
+        while left > 0.0 {
+            let dt = left.min(FLUID_STEP);
+            left -= dt;
+            let heights = self.heights;
+            for spike in 0..FLUID_SPIKES {
+                let before = heights[spike.saturating_sub(1)];
+                let after = heights[(spike + 1).min(FLUID_SPIKES - 1)];
+                let height = heights[spike];
+                let pull = FLUID_STIFFNESS * (targets[spike] - height)
+                    + FLUID_TENSION * ((before + after) * 0.5 - height)
+                    - FLUID_DAMPING * self.speeds[spike];
+                self.speeds[spike] += pull * dt;
+                self.heights[spike] = (height + self.speeds[spike] * dt).clamp(-0.25, 1.3);
+            }
+            let pull = POOL_STIFFNESS * (loudness - self.pool) - POOL_DAMPING * self.pool_speed;
+            self.pool_speed += pull * dt;
+            self.pool = (self.pool + self.pool_speed * dt).clamp(-0.5, 1.5);
+        }
+        if self.settled() {
+            self.heights = [0.0; FLUID_SPIKES];
+            self.speeds = [0.0; FLUID_SPIKES];
+            self.pool = 0.0;
+            self.pool_speed = 0.0;
+        } else {
+            self.clock += elapsed;
+        }
+    }
+
+    /// Each spike's height, from about 0 to 1, bass first.
+    pub fn heights(&self) -> &[f32; FLUID_SPIKES] {
+        &self.heights
+    }
+
+    /// How far the pool has swelled, from about 0 to 1.
+    pub fn pool(&self) -> f32 {
+        self.pool
+    }
+
+    /// Seconds the fluid has been moving.
+    pub fn clock(&self) -> f32 {
+        self.clock
+    }
+
+    /// Whether every spike and the pool are at rest.
+    pub fn settled(&self) -> bool {
+        self.heights
+            .iter()
+            .chain(&self.speeds)
+            .chain([&self.pool, &self.pool_speed])
+            .all(|value| value.abs() < FLUID_REST)
+    }
+}
+
+#[cfg(test)]
+mod ferrofluid_tests {
+    use super::*;
+
+    #[test]
+    fn spikes_rise_with_their_band_overshoot_and_come_back_to_rest() {
+        let mut fluid = Ferrofluid::default();
+        let start = Instant::now();
+        let mut levels = [0.0; WIDE_BANDS];
+        levels[..10].fill(1.0);
+        let mut highest: f32 = 0.0;
+        for frame in 1..=60 {
+            fluid.step(&levels, start + Duration::from_millis(frame * 16));
+            highest = highest.max(fluid.heights()[0]);
+        }
+        assert!(highest > 0.85, "the bass spike rises: {highest}");
+        assert!(fluid.heights()[0] > fluid.heights()[FLUID_SPIKES - 1]);
+        assert!(fluid.pool() > 0.0, "the pool swells with the sound");
+        // Silence: the springs settle and the fluid stops moving.
+        for frame in 61..=400 {
+            fluid.step(&[], start + Duration::from_millis(frame * 16));
+        }
+        assert!(fluid.settled());
+        let clock = fluid.clock();
+        fluid.step(&[], start + Duration::from_secs(10));
+        assert_eq!(fluid.clock(), clock, "a still pool stays still");
+    }
+
+    #[test]
+    fn a_long_frame_cannot_blow_the_springs_up() {
+        let mut fluid = Ferrofluid::default();
+        let start = Instant::now();
+        let levels = [1.0; WIDE_BANDS];
+        fluid.step(&levels, start);
+        fluid.step(&levels, start + Duration::from_secs(5));
+        assert!(
+            fluid
+                .heights()
+                .iter()
+                .all(|height| height.is_finite() && *height <= 1.3)
+        );
+    }
+}
+
+/// How fast the rims brighten to a louder level, and how slowly they fade
+/// back, as time constants in seconds: a kick lights them at once, and the
+/// light falls away like a struck bell rather than blinking off.
+const RIM_ATTACK: f32 = 0.025;
+const RIM_RELEASE: f32 = 0.32;
+/// The pulse a quiet rim rests at counts as still below this.
+const RIM_REST: f32 = 0.004;
+/// How many of the lowest analyser bands count as bass.
+const RIM_BASS_BANDS: usize = 12;
+
+/// The glow of the glass rims: one level, from 0 to 1, that leaps with the
+/// bass and the overall loudness and falls back slowly. Only the envelope
+/// lives here; the window draws the light.
+#[derive(Default)]
+pub struct RimPulse {
+    level: f32,
+    last: Option<Instant>,
+}
+
+impl RimPulse {
+    /// Follow this frame's analyser `levels` and return the glow.
+    pub fn step(&mut self, levels: &[f32], now: Instant) -> f32 {
+        let dt = self
+            .last
+            .map_or(0.0, |last| {
+                now.saturating_duration_since(last).as_secs_f32()
+            })
+            .min(0.25);
+        self.last = Some(now);
+        let bass = levels
+            .iter()
+            .take(RIM_BASS_BANDS)
+            .copied()
+            .fold(0.0_f32, f32::max);
+        let overall = if levels.is_empty() {
+            0.0
+        } else {
+            levels.iter().sum::<f32>() / levels.len() as f32
+        };
+        let target = (0.7 * bass + 0.6 * overall).clamp(0.0, 1.0);
+        let tau = if target > self.level {
+            RIM_ATTACK
+        } else {
+            RIM_RELEASE
+        };
+        self.level += (target - self.level) * (1.0 - (-dt / tau).exp());
+        if self.level < RIM_REST && target < RIM_REST {
+            self.level = 0.0;
+        }
+        self.level
+    }
+
+    /// The glow as last stepped.
+    pub fn level(&self) -> f32 {
+        self.level
+    }
+
+    /// Whether the glow has faded out and needs no more frames.
+    pub fn settled(&self) -> bool {
+        self.level == 0.0
+    }
+}
+
+#[cfg(test)]
+mod rim_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_bass_hit_lights_the_rims_at_once_and_they_fade_out() {
+        let mut pulse = RimPulse::default();
+        let start = Instant::now();
+        pulse.step(&[0.0; WIDE_BANDS], start);
+        let mut loud = [0.0; WIDE_BANDS];
+        loud[..RIM_BASS_BANDS].fill(1.0);
+        let lit = pulse.step(&loud, start + Duration::from_millis(80));
+        assert!(
+            lit > 0.6,
+            "a kick should light the rims within a frame or few: {lit}"
+        );
+        let mut now = start + Duration::from_millis(80);
+        let mut previous = lit;
+        let mut faded = false;
+        for _ in 0..300 {
+            now += Duration::from_millis(16);
+            let level = pulse.step(&[0.0; WIDE_BANDS], now);
+            assert!(level <= previous, "the fade should never brighten");
+            previous = level;
+            faded |= pulse.settled();
+        }
+        assert!(faded, "the rims should come to rest in silence");
+    }
+
+    #[test]
+    fn the_glow_stays_between_dark_and_full() {
+        let mut pulse = RimPulse::default();
+        let start = Instant::now();
+        pulse.step(&[1.0; WIDE_BANDS], start);
+        let level = pulse.step(&[1.0; WIDE_BANDS], start + Duration::from_secs(1));
+        assert!((0.0..=1.0).contains(&level));
+    }
+}

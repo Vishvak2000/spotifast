@@ -93,6 +93,13 @@ const OPTIMISTIC_HOLD: Duration = Duration::from_millis(2500);
 const ACCENT_RETRY: Duration = Duration::from_secs(5);
 const ACCENT_READS: u32 = 3;
 
+/// The blurred cover behind a liquid glass window.
+pub struct GlassBackdrop {
+    url: String,
+    picture: Option<crate::images::Backdrop>,
+    texture: Option<egui::TextureHandle>,
+}
+
 /// A cover whose colour could not be read: how often it failed, and when to
 /// ask for it again.
 struct AccentFailure {
@@ -738,6 +745,11 @@ pub struct App {
     accent_missing: HashSet<String>,
     /// Covers that could not be read, for now or for good.
     accent_failed: HashMap<String, AccentFailure>,
+    /// The liquid glass backdrop: the cover it was blurred from, its
+    /// picture until the UI uploads it, and the texture once it has.
+    backdrop: Option<GlassBackdrop>,
+    /// The cover whose backdrop is being blurred, so it is asked for once.
+    backdrop_pending: Option<String>,
 
     pub dialog: Option<Dialog>,
     /// Duplicate confirmations waiting for the open one to be answered, as
@@ -1024,6 +1036,11 @@ pub struct App {
     pub winamp: crate::winamp::WinampState,
     /// The spectrum behind the player bar, when that is chosen.
     pub player_bar_analyser: crate::vis::WideAnalyser,
+    /// The player bar's ferrofluid, whose spikes follow the analyser.
+    pub player_bar_fluid: crate::vis::Ferrofluid,
+    pub rim_pulse: crate::vis::RimPulse,
+    /// The same fluid drawn behind the liquid glass across the window.
+    pub glass_fluid: Option<crate::ui::glass_fluid::GlassFluid>,
     /// The window's pixels per point when it last drew, so artwork chosen
     /// away from the drawing code fits the display it lands on.
     pub pixels_per_point: f32,
@@ -1508,6 +1525,8 @@ impl App {
             accent_pending: HashSet::new(),
             accent_missing: HashSet::new(),
             accent_failed: HashMap::new(),
+            backdrop: None,
+            backdrop_pending: None,
             dialog: None,
             duplicate_prompts: Default::default(),
             cover_request: 0,
@@ -1657,6 +1676,9 @@ impl App {
             held_update: None,
             winamp: crate::winamp::WinampState::new(session.winamp_pos, tap, eq),
             player_bar_analyser: crate::vis::WideAnalyser::default(),
+            player_bar_fluid: crate::vis::Ferrofluid::default(),
+            rim_pulse: crate::vis::RimPulse::default(),
+            glass_fluid: None,
             pixels_per_point: 1.0,
         };
         app.local.volume = app.settings.volume;
@@ -2822,6 +2844,29 @@ impl App {
         self.accents.get(&url).copied()
     }
 
+    /// The liquid glass backdrop for the playing song: the texture of its
+    /// cover blurred, or the last one while the new one is made. Asks the
+    /// backend for a song's cover the first time it plays.
+    pub fn glass_backdrop(&mut self, ctx: &egui::Context) -> Option<egui::TextureId> {
+        let url = self
+            .now_playing()
+            .and_then(|now| now.art_small.or(now.art_url));
+        if let Some(url) = url
+            && self.backdrop.as_ref().is_none_or(|shown| shown.url != url)
+            && self.backdrop_pending.as_deref() != Some(url.as_str())
+        {
+            self.backdrop_pending = Some(url.clone());
+            self.backend.send(Command::Backdrop { url });
+        }
+        let shown = self.backdrop.as_mut()?;
+        if let Some(picture) = shown.picture.take() {
+            let image = egui::ColorImage::from_rgba_unmultiplied(picture.size, &picture.rgba);
+            shown.texture =
+                Some(ctx.load_texture("glass-backdrop", image, egui::TextureOptions::LINEAR));
+        }
+        shown.texture.as_ref().map(egui::TextureHandle::id)
+    }
+
     /// The playing art's colours, the accent first, for the visualizer.
     pub fn now_playing_palette(&self) -> Option<&[[u8; 3]]> {
         if !self.settings.accent_from_art {
@@ -3042,9 +3087,13 @@ impl App {
     fn handle_backend_events(&mut self, events: Vec<Event>) {
         for event in events {
             // Offline, as in demo mode, disk-only audio clearing, colours
-            // read from cover art and local update checks still come through.
+            // and backdrops read from cover art and local update checks
+            // still come through.
             if self.offline
-                && !matches!(&event, Event::Accent { .. } | Event::AudioCacheCleared(_))
+                && !matches!(
+                    &event,
+                    Event::Accent { .. } | Event::Backdrop { .. } | Event::AudioCacheCleared(_)
+                )
                 && (self.update_source.is_github()
                     || !matches!(
                         &event,
@@ -3182,6 +3231,20 @@ impl App {
                     self.handle_remote_volume(&device_id, volume);
                 }
                 Event::Api(response) => self.handle_api(*response),
+                Event::Backdrop { url, backdrop } => {
+                    if self.backdrop_pending.as_deref() == Some(url.as_str()) {
+                        self.backdrop_pending = None;
+                    }
+                    // A cover that cannot be read keeps the last backdrop;
+                    // the next song asks again.
+                    if let Ok(picture) = backdrop {
+                        self.backdrop = Some(GlassBackdrop {
+                            url,
+                            picture: Some(picture),
+                            texture: None,
+                        });
+                    }
+                }
                 Event::Accent { url, palette } => {
                     self.accent_pending.remove(&url);
                     match palette {

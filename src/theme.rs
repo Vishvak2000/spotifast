@@ -36,6 +36,12 @@ pub struct Palette {
     /// it; its alpha is the strength. Transparent leaves the plain window.
     #[serde(default)]
     pub tint: Color32,
+    /// Liquid glass: the light along the edges of the panels, with its alpha
+    /// as the strength. Any alpha draws the playing cover, blurred, behind
+    /// the whole window, so a theme with see-through `window` and `panel`
+    /// colours shows it through them. Transparent is the plain window.
+    #[serde(default)]
+    pub glass: Color32,
 }
 
 impl Palette {
@@ -59,6 +65,7 @@ impl Palette {
             overlay: Color32::from_rgb(0x22, 0x27, 0x2e),
             shadow: Color32::from_black_alpha(140),
             tint: Color32::TRANSPARENT,
+            glass: Color32::TRANSPARENT,
         }
     }
 
@@ -82,7 +89,14 @@ impl Palette {
             overlay: Color32::from_rgb(0xff, 0xff, 0xff),
             shadow: Color32::from_black_alpha(50),
             tint: Color32::TRANSPARENT,
+            glass: Color32::TRANSPARENT,
         }
+    }
+
+    /// Whether this is a liquid glass palette: the blurred cover behind the
+    /// window and a light rim on the panels (see [`Palette::glass`]).
+    pub fn is_glass(&self) -> bool {
+        self.glass.a() > 0
     }
 
     /// The hover fill of a disc filled with `text`, such as the play button.
@@ -154,6 +168,7 @@ impl fastframe_theme::Palette for Palette {
             "overlay" => self.overlay = color,
             "shadow" => self.shadow = color,
             "tint" => self.tint = color,
+            "glass" => self.glass = color,
             _ => return false,
         }
         true
@@ -1367,6 +1382,18 @@ pub(crate) mod tests {
         assert!(!light.dark);
         assert_eq!(light.accent, Color32::from_rgb(140, 63, 165));
         assert_eq!(light.window, Palette::light().window);
+    }
+
+    #[test]
+    fn liquid_glass_opts_in_with_translucent_panels() {
+        let palette: Palette =
+            fastframe_theme::parse_palette(include_str!("../contrib/themes/Liquid Glass.json"))
+                .unwrap();
+        assert!(palette.is_glass());
+        assert!(palette.window.a() < 255);
+        assert!(palette.panel.a() < 255);
+        assert!(!Palette::dark().is_glass());
+        assert!(!Palette::light().is_glass());
     }
 
     /// Ristretto's brown window must not open blue-grey menus.

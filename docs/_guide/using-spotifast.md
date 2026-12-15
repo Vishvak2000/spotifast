@@ -518,10 +518,17 @@ to treble with peaks that hang and fall, and **Waveform** draws the sound's
 wave as a glowing line. With **Colour from album art** on, both sweep from
 bass to treble across up to four colours read from the cover, its hues first
 and its greys after, so a black and white cover moves in grey; with it off,
-they take the accent colour. It follows the equalizer, not the volume, and moves only while the
+they take the accent colour.
+
+**Ferrofluid** raises dark spikes with the music. **Rim glow** lights the
+top of the player bar with the bass. Load the Liquid Glass theme from
+`contrib/themes` to see the blurred cover through the panels. In this theme,
+Ferrofluid spreads behind the panels and Rim glow lights their edges.
+
+The visualizer follows the equalizer and ignores volume. It moves only while the
 song plays on this computer. It is off by default. Clicking the player
 bar's empty space switches it, as Winamp's visualizer did: off, then
-Spectrum, then Waveform, then off again. **Frame rate** in **Settings >
+Spectrum, Waveform, Ferrofluid, Rim glow, then off again. **Frame rate** in **Settings >
 Appearance** sets how often it and the mini player's analyser draw: 30, 60
 (the default), the rate of the screen showing the window, or Uncapped,
 which follows the display. They draw at half that rate while Spotifast's

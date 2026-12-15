@@ -336,6 +336,23 @@ impl ArtLoader {
         .unwrap_or_else(|error| Err(error.to_string()))
     }
 
+    /// `url`'s cover blurred into a small picture for the liquid glass
+    /// backdrop, as [`art_backdrop`] makes it. Bytes that do not decode are
+    /// discarded first, as for [`Self::palette`].
+    pub async fn backdrop(&self, url: &str) -> Result<Backdrop, String> {
+        let bytes = self.fetch(url).await?;
+        let (art, url) = (self.clone(), url.to_string());
+        tokio::task::spawn_blocking(move || {
+            let backdrop = art_backdrop(&bytes);
+            if backdrop.is_err() {
+                art.discard(&url);
+            }
+            backdrop
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.to_string()))
+    }
+
     /// Drops the held source bytes once egui has made a texture. The disk
     /// cache remains for later reloads. Answers whether any bytes were still
     /// held, which is true once per load: the frame the texture first
@@ -785,6 +802,44 @@ const PALETTE_HUE_GAP: f32 = 1.0 / 12.0;
 /// its greys count as one colour. Empty for a cover with no colour to
 /// give; an error when the bytes do not decode, so the cover can be
 /// downloaded again.
+/// The side of the liquid glass backdrop, in pixels. The GPU stretches it
+/// over the window with linear filtering, so a small, already blurred
+/// picture is all it needs: it is made once per cover, off the UI thread.
+pub const BACKDROP_SIDE: u32 = 64;
+
+/// A cover blurred for the liquid glass backdrop: straight RGBA, opaque.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Backdrop {
+    pub size: [usize; 2],
+    pub rgba: Vec<u8>,
+}
+
+/// Shrinks a cover to [`BACKDROP_SIDE`] pixels square, blurs it until no
+/// shape is left, only its colours, and lifts their saturation a little, as
+/// a light behind frosted glass does.
+pub fn art_backdrop(bytes: &[u8]) -> Result<Backdrop, String> {
+    let decoded =
+        decode(bytes).map_err(|error| format!("the cover's bytes do not decode: {error}"))?;
+    let small = decoded
+        .resize_exact(
+            BACKDROP_SIDE,
+            BACKDROP_SIDE,
+            image::imageops::FilterType::Triangle,
+        )
+        .to_rgba8();
+    let mut blurred = image::imageops::blur(&small, 7.0);
+    for pixel in blurred.pixels_mut() {
+        let [r, g, b, _] = pixel.0.map(f32::from);
+        let grey = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        let lift = |c: f32| (grey + (c - grey) * 1.35).clamp(0.0, 255.0) as u8;
+        pixel.0 = [lift(r), lift(g), lift(b), 255];
+    }
+    Ok(Backdrop {
+        size: [BACKDROP_SIDE as usize; 2],
+        rgba: blurred.into_raw(),
+    })
+}
+
 pub fn art_palette(bytes: &[u8]) -> Result<Vec<[u8; 3]>, String> {
     let decoded =
         decode(bytes).map_err(|error| format!("the cover's bytes do not decode: {error}"))?;
@@ -2919,6 +2974,37 @@ mod tests {
             .write_to(&mut encoded, image::ImageFormat::Png)
             .unwrap();
         Bytes::Shared(Arc::from(encoded.into_inner()))
+    }
+
+    /// The liquid glass backdrop is a small opaque square whatever the
+    /// cover's size, keeps a plain cover's colour, and lifts a coloured
+    /// cover's saturation rather than greying it.
+    #[test]
+    fn a_covers_backdrop_is_a_small_blurred_square() {
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_fn(300, 200, |x, _| {
+            if x < 150 {
+                image::Rgb([200, 60, 60])
+            } else {
+                image::Rgb([60, 60, 200])
+            }
+        })
+        .write_to(&mut encoded, image::ImageFormat::Png)
+        .unwrap();
+        let backdrop = art_backdrop(encoded.get_ref()).unwrap();
+        let side = BACKDROP_SIDE as usize;
+        assert_eq!(backdrop.size, [side, side]);
+        assert_eq!(backdrop.rgba.len(), side * side * 4);
+        assert!(backdrop.rgba.chunks(4).all(|pixel| pixel[3] == 255));
+        // The left edge stays red and the right edge blue: blurred, not
+        // averaged into one colour.
+        let at = |x: usize| &backdrop.rgba[(side / 2 * side + x) * 4..][..3];
+        assert!(at(0)[0] > at(0)[2], "{:?}", at(0));
+        assert!(at(side - 1)[2] > at(side - 1)[0], "{:?}", at(side - 1));
+
+        let grey = art_backdrop(&png([90, 90, 90])[..]).unwrap();
+        assert!(grey.rgba.chunks(4).all(|pixel| pixel[..3] == [90, 90, 90]));
+        assert!(art_backdrop(b"not a picture").is_err());
     }
 
     /// A fast scroll asks for many copies at once; only a few are made at
